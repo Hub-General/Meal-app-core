@@ -1,11 +1,12 @@
 import { prisma } from "../db/prisma";
 import { NotificationType } from "../enums/ENotificationTypes";
 import { digiHRService } from "../services/digiHRService";
+import { holidayService } from "../services/holidayService";
 import { notificationService } from "../services/notificationService";
 import { weekMenuScheduleService } from "../services/weekMenuScheduleService";
 import { getISOWeekInfo, getUnavailableDays, getWeekRange } from "../helpers/dateFunctions";
 import { tasteProfileService } from "../services/tasteProfileService";
-import { SelectionStatus, SelectionType, WeekMenuStatus } from "../generated/prisma";
+import { Days, SelectionStatus, SelectionType, WeekMenuStatus } from "../generated/prisma";
 
 export async function syncDigiHRUsers() {
     await digiHRService.syncUsersWithDatabase();
@@ -127,89 +128,66 @@ export async function activateWeeklyMenu(targetWeek: { week: number; year: numbe
 }
 
 export async function autoSubmitUserPreferences(targetScheduleId?: number) {
-    let activeWeekMenu;
-    if (targetScheduleId) {
-        activeWeekMenu = await prisma.weekMenuSchedule.findUnique({
-            where: {
-                id: targetScheduleId,
-            },
-            select: {
-                id: true,
-                week: true,
-                year: true,
-                menuId: true,
-                excludedUserIds: true,
-            },
-        });
-    } else {
-        activeWeekMenu = await prisma.weekMenuSchedule.findFirst({
-            where: {
-                status: WeekMenuStatus.ACTIVE,
-            },
-            select: {
-                id: true,
-                week: true,
-                year: true,
-                menuId: true,
-                excludedUserIds: true,
-            },
-        });
-    }
+    const activeWeekMenu = await prisma.weekMenuSchedule.findFirst({
+        where: targetScheduleId ? { id: targetScheduleId } : { status: WeekMenuStatus.ACTIVE },
+        select: {
+            id: true,
+            week: true,
+            year: true,
+            menuId: true,
+            excludedUserIds: true,
+        },
+    });
 
     if (!activeWeekMenu) {
         throw new Error("No active week menu schedule found");
     }
 
-    const { weekStart, weekEnd } = getWeekRange(
-        activeWeekMenu.week,
-        activeWeekMenu.year,
-    );
-
+    const { weekStart, weekEnd } = getWeekRange(activeWeekMenu.week, activeWeekMenu.year);
     const excludedUserIds = activeWeekMenu.excludedUserIds ?? [];
 
-    const users = await prisma.userPreferences.findMany({
-        where: {
-            autoSubmitPreset: true,
-            ...(excludedUserIds.length > 0 ? { userId: { notIn: excludedUserIds } } : {}),
-
-            user: {
-                status: "ACTIVE",
-                presets: {
-                    some: {
-                        isDefault: true,
-                        menuId: activeWeekMenu.menuId,
-                    },
-                },
-            },
-        },
-        select: {
-            userId: true,
-
-            user: {
-                select: {
+    const [weekHolidays, users] = await Promise.all([
+        holidayService.getHolidaysForWeek(activeWeekMenu.week, activeWeekMenu.year),
+        prisma.userPreferences.findMany({
+            where: {
+                autoSubmitPreset: true,
+                ...(excludedUserIds.length > 0 ? { userId: { notIn: excludedUserIds } } : {}),
+                user: {
+                    status: "ACTIVE",
                     presets: {
-                        where: {
+                        some: {
                             isDefault: true,
                             menuId: activeWeekMenu.menuId,
                         },
-                        take: 1,
-                        select: {
-                            presetItems: {
-                                select: {
-                                    menuDayId: true,
-                                    dayMealId: true,
-                                    menuDay: {
-                                        select: {
-                                            day: true,
+                    },
+                },
+            },
+            select: {
+                userId: true,
+                user: {
+                    select: {
+                        presets: {
+                            where: {
+                                isDefault: true,
+                                menuId: activeWeekMenu.menuId,
+                            },
+                            take: 1,
+                            select: {
+                                presetItems: {
+                                    select: {
+                                        menuDayId: true,
+                                        dayMealId: true,
+                                        menuDay: {
+                                            select: { day: true },
                                         },
-                                    },
-                                    menuDayMeals: {
-                                        select: {
-                                            isActive: true,
-                                            meal: {
-                                                select: {
-                                                    name: true,
-                                                    isActive: true,
+                                        menuDayMeals: {
+                                            select: {
+                                                isActive: true,
+                                                meal: {
+                                                    select: {
+                                                        name: true,
+                                                        isActive: true,
+                                                    },
                                                 },
                                             },
                                         },
@@ -217,41 +195,34 @@ export async function autoSubmitUserPreferences(targetScheduleId?: number) {
                                 },
                             },
                         },
-                    },
-
-                    userAvailability: {
-                        where: {
-                            startDate: {
-                                lte: weekEnd,
+                        userAvailability: {
+                            where: {
+                                startDate: { lte: weekEnd },
+                                endDate: { gte: weekStart },
                             },
-                            endDate: {
-                                gte: weekStart,
+                            select: {
+                                startDate: true,
+                                endDate: true,
                             },
-                        },
-                        select: {
-                            startDate: true,
-                            endDate: true,
                         },
                     },
                 },
             },
-        },
-    });
+        }),
+    ]);
 
     if (users.length === 0) {
         return "No users with auto-submit presets found";
     }
 
+    const holidayDays = new Set<Days>(weekHolidays.map((h) => h.dayName as Days));
     const selections = [];
     const usersWithUnavailableMeals = new Map<number, { dayNames: string[]; mealNames: string[] }>();
     const usersAllValid: number[] = [];
 
     for (const user of users) {
         const preset = user.user.presets[0];
-
-        if (!preset || preset.presetItems.length === 0) {
-            continue;
-        }
+        if (!preset || preset.presetItems.length === 0) continue;
 
         const unavailableDays = getUnavailableDays(
             weekStart,
@@ -259,45 +230,48 @@ export async function autoSubmitUserPreferences(targetScheduleId?: number) {
             user.user.userAvailability,
         );
 
-        let userHasUnavailableMeal = false;
         const unavailableDaysList: string[] = [];
         const unavailableMealsList: string[] = [];
 
         for (const item of preset.presetItems) {
-            const isUserUnavailable = unavailableDays.has(
-                item.menuDay.day,
-            );
+            const day = item.menuDay.day;
+            const isHoliday = holidayDays.has(day);
+            const isUserUnavailable = unavailableDays.has(day);
             const isMealActive = Boolean(
                 (item.menuDayMeals?.isActive ?? true) && (item.menuDayMeals?.meal?.isActive ?? true)
             );
 
-            if (!isMealActive) {
-                userHasUnavailableMeal = true;
-                unavailableDaysList.push(item.menuDay.day);
+            let selectionType: SelectionType = SelectionType.MEAL;
+            let dayMealId: number | null = item.dayMealId;
+
+            if (isHoliday) {
+                selectionType = SelectionType.HOLIDAY;
+                dayMealId = null;
+            } else if (isUserUnavailable) {
+                selectionType = SelectionType.UNAVAILABLE;
+                dayMealId = null;
+            } else if (!isMealActive) {
+                selectionType = SelectionType.UNAVAILABLE;
+                dayMealId = null;
+                unavailableDaysList.push(day);
                 if (item.menuDayMeals?.meal?.name) {
                     unavailableMealsList.push(item.menuDayMeals.meal.name);
                 }
             }
 
-            const isUnavailable = isUserUnavailable || !isMealActive;
-
             selections.push({
                 menuDayId: item.menuDayId,
-                dayMealId: isUnavailable 
-                    ? null
-                    : item.dayMealId,
+                dayMealId,
                 weekMenuScheduleId: activeWeekMenu.id,
                 createdBy: user.userId,
                 createdFor: user.userId,
                 guestCount: 1,
                 selectionStatus: SelectionStatus.PENDING,
-                selectionType: isUnavailable
-                    ? SelectionType.UNAVAILABLE
-                    : SelectionType.MEAL,
+                selectionType,
             });
         }
 
-        if (userHasUnavailableMeal) {
+        if (unavailableDaysList.length > 0) {
             usersWithUnavailableMeals.set(user.userId, {
                 dayNames: unavailableDaysList,
                 mealNames: unavailableMealsList,
@@ -316,31 +290,36 @@ export async function autoSubmitUserPreferences(targetScheduleId?: number) {
         skipDuplicates: true,
     });
 
-    // 1. Notify users whose preset had an unavailable meal (both email & push)
-    if (usersWithUnavailableMeals.size > 0) {
-        const notifyPromises = Array.from(usersWithUnavailableMeals.entries()).map(([userId, details]) => {
-            const mealDetailStr = details.mealNames.length > 0
-                ? ` (${details.mealNames.join(", ")} on ${details.dayNames.join(", ")})`
-                : "";
-            return notificationService.customNotifyUsers({
+    const notificationTasks: Promise<unknown>[] = [];
+
+    for (const [userId, details] of usersWithUnavailableMeals.entries()) {
+        const mealDetailStr = details.mealNames.length > 0
+            ? ` (${details.mealNames.join(", ")} on ${details.dayNames.join(", ")})`
+            : "";
+        notificationTasks.push(
+            notificationService.customNotifyUsers({
                 userIds: [userId],
                 type: NotificationType.PRESET_UPDATE,
                 title: "Preset Auto-Submitted: Unavailable Meal Detected",
                 message: `Your preset was automatically submitted for this week, but an unavailable meal was detected${mealDetailStr}. The selection has been set to unavailable. Please check your meal selections to choose an alternative.`,
                 description: `Your preset was auto-submitted with an unavailable meal${mealDetailStr}. Please check your selections.`,
-            });
-        });
-        await Promise.allSettled(notifyPromises);
+            })
+        );
     }
 
-    // 2. Notify users whose preset was completely valid (push notification confirmation)
     if (usersAllValid.length > 0) {
-        await notificationService.notifyUsers({
-            recipientIds: usersAllValid,
-            title: "Preset submitted",
-            description: `Your preset was automatically submitted for this week.`,
-            type: NotificationType.MEAL_SELECTED_CONFIRMATION,
-        });
+        notificationTasks.push(
+            notificationService.notifyUsers({
+                recipientIds: usersAllValid,
+                title: "Preset submitted",
+                description: "Your preset was automatically submitted for this week.",
+                type: NotificationType.MEAL_SELECTED_CONFIRMATION,
+            })
+        );
+    }
+
+    if (notificationTasks.length > 0) {
+        await Promise.allSettled(notificationTasks);
     }
 
     const unavailableNotice = usersWithUnavailableMeals.size > 0
