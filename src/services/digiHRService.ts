@@ -57,11 +57,12 @@ export const digiHRService = {
         }
         const user_leaves = await res.json() as DigiHRUserLeave[];
 
-        const today = new Date();
+        const todayStart = new Date();
+        todayStart.setUTCHours(0, 0, 0, 0);
 
         return user_leaves.filter(leave => 
             leave.ApprovalStatus === "Approved" && 
-            new Date(leave.StartDate) > today &&
+            new Date(leave.EndDate) >= todayStart &&
             leave.UserID !== null
         );
     },
