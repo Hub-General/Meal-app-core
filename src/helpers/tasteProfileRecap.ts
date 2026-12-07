@@ -85,7 +85,6 @@ interface CachedOfficeYearData {
     officeMealStats: Map<number, OfficeMealAggregate>;
     officeCrownMeal: OfficeMealAggregate | null;
     peerMatchesByUserId: Map<number, CachedPeerMatchPair>;
-    peerMatchesByUserId: Map<number, CachedPeerMatchPair>;
 }
 
 const officeRecapCache = new Map<number, CachedOfficeYearData>();
@@ -97,7 +96,6 @@ const TWIN_WEIGHT_STYLE = 0.15;
 const TWIN_WEIGHT_HABITS = 0.10;
 const MIN_TASTE_TWIN_MEALS = 20;
 const TWIN_MIN_SIMILARITY_PERCENT = 30;
-const OPPOSITE_MAX_SIMILARITY_PERCENT = 50;
 const OPPOSITE_MAX_SIMILARITY_PERCENT = 50;
 
 const EMPTY_METRICS: StoredTasteProfileMetrics = {
@@ -444,7 +442,6 @@ function getOrBuildOfficeYearData(
         const parsed: ParsedProfileRow = {
             ...row,
             parsedMetrics,
-            parsedMetrics,
             resolvedPersonality: resolvePersonality(row.personalityType),
             resolvedFavoriteProtein:
                 row.favoriteProtein ??
@@ -624,7 +621,6 @@ function getOrBuildOfficeYearData(
         officeMealStats,
         officeCrownMeal,
         peerMatchesByUserId,
-        peerMatchesByUserId,
     };
 
     officeRecapCache.set(calendarYear, yearData);
@@ -686,7 +682,6 @@ export function buildTasteProfileRecap(
         officeAverages,
         officeMealStats,
         officeCrownMeal,
-        peerMatchesByUserId,
         peerMatchesByUserId,
     } = getOrBuildOfficeYearData(calendarYear, allProfiles);
 
@@ -1082,21 +1077,12 @@ export function buildTasteProfileRecap(
     }
 
     // ── 7. Office Taste Twin & Taste Opposite (O(1) Cached Map Lookup) ───────
-    // ── 7. Office Taste Twin & Taste Opposite (O(1) Cached Map Lookup) ───────
     let tasteTwinCard: UnorderedSlideCard | null = null;
     let tasteOppositeCard: UnorderedSlideCard | null = null;
     const cachedMatches = peerMatchesByUserId.get(targetUserId);
 
     if (cachedMatches) {
-    const cachedMatches = peerMatchesByUserId.get(targetUserId);
-
-    if (cachedMatches) {
         let twinUserId: number | null = null;
-        const bestCandidate = cachedMatches.twin;
-
-        if (bestCandidate) {
-            const bestPeer = bestCandidate.peer;
-            const rawTwinScore = Math.min(99, Math.round(bestCandidate.score * 100));
         const bestCandidate = cachedMatches.twin;
 
         if (bestCandidate) {
@@ -1107,13 +1093,8 @@ export function buildTasteProfileRecap(
                 const peerName = bestPeer.user?.name ?? `User #${bestPeer.userId}`;
                 const sharedFavoriteProtein =
                     bestCandidate.sharesFavProtein && favoriteProtein
-                    bestCandidate.sharesFavProtein && favoriteProtein
                         ? resolveProteinName(favoriteProtein, proteinNameMap)
                         : null;
-                const sharedMeal = userMetrics.topMeals.find(
-                    (um) => getPeerMealOrderCount(bestPeer.parsedMetrics, um.id) > 0
-                );
-                const bestSharedMealName = sharedMeal?.name ?? null;
                 const sharedMeal = userMetrics.topMeals.find(
                     (um) => getPeerMealOrderCount(bestPeer.parsedMetrics, um.id) > 0
                 );
@@ -1148,15 +1129,9 @@ export function buildTasteProfileRecap(
         if (lowestCandidate && lowestCandidate.peer.userId !== twinUserId) {
             const lowestPeer = lowestCandidate.peer;
             const rawOppositeScore = Math.max(0, Math.round(lowestCandidate.score * 100));
-        const lowestCandidate = cachedMatches.opposite;
-        if (lowestCandidate && lowestCandidate.peer.userId !== twinUserId) {
-            const lowestPeer = lowestCandidate.peer;
-            const rawOppositeScore = Math.max(0, Math.round(lowestCandidate.score * 100));
             if (rawOppositeScore <= OPPOSITE_MAX_SIMILARITY_PERCENT) {
                 const peerName = lowestPeer.user?.name ?? `User #${lowestPeer.userId}`;
                 const peerTopMeal = lowestPeer.parsedMetrics.topMeals[0]?.name ?? null;
-                const peerFavoriteProtein = lowestPeer.resolvedFavoriteProtein
-                    ? resolveProteinName(lowestPeer.resolvedFavoriteProtein, proteinNameMap)
                 const peerFavoriteProtein = lowestPeer.resolvedFavoriteProtein
                     ? resolveProteinName(lowestPeer.resolvedFavoriteProtein, proteinNameMap)
                     : null;
@@ -1228,14 +1203,6 @@ export function buildTasteProfileRecap(
         isUser: true,
     };
     const dominantMeta = tastePersonalities[dominantCohort.type];
-    const dominantCohort = officeProfiles[0] ?? {
-        type: userPersonality,
-        name: personalityMeta.name,
-        count: cohortCount,
-        percentage: cohortPercentage,
-        isUser: true,
-    };
-    const dominantMeta = tastePersonalities[dominantCohort.type];
     const userCohortRank =
         1 + officeProfiles.filter((item) => item.count > cohortCount).length;
 
@@ -1254,7 +1221,6 @@ export function buildTasteProfileRecap(
             repeatedMeals: userMetrics.repeatedMeals,
         }),
 
-        // 2. Personality (User's own personality)
         // 2. Personality (User's own personality)
         {
             id: "slide-personality",
@@ -1285,27 +1251,6 @@ export function buildTasteProfileRecap(
             description: `Across ${totalParticipants} active diners, the office split into ${officeProfiles.length} distinct taste personalities this year.`,
             value: cohortPercentage,
             unit: "% in your tribe",
-            rank: null,
-            totalParticipants,
-            percentile: cohortPercentage,
-            officeAverage: null,
-        },
-
-        // 3. Office Personalities Map (Descending array of office profiles with isUser flag)
-        {
-            id: "slide-personality-map",
-            category: "PERSONALITY_MAP",
-            title:
-                dominantCohort.type === userPersonality
-                    ? `${dominantMeta.pluralName} Rule the Office (${dominantCohort.percentage}%)`
-                    : `The Office Palate: ${dominantMeta.pluralName} Lead at ${dominantCohort.percentage}%`,
-            subtitle:
-                dominantCohort.type === userPersonality
-                    ? `Your ${personalityMeta.name} tribe is the #1 largest personality group in the office (${dominantCohort.count} of ${totalParticipants} colleagues)`
-                    : `${dominantCohort.count} colleagues are ${dominantMeta.pluralName}, while your ${personalityMeta.name} group has ${cohortCount} (${cohortPercentage}%)`,
-            description: `Across ${totalParticipants} active diners, the office split into ${officeProfiles.length} distinct taste personalities this year.`,
-            value: cohortPercentage,
-            unit: "% in your tribe",
             rank: userCohortRank,
             totalParticipants,
             percentile: cohortPercentage,
@@ -1313,7 +1258,6 @@ export function buildTasteProfileRecap(
             metadata: officeProfiles,
         },
 
-        // 4. Top Meal
         // 4. Top Meal
         topMealCard,
 
