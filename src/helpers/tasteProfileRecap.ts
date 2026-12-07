@@ -29,14 +29,20 @@ export interface RawTasteProfileRow {
     } | null;
 }
 
+interface SparseUnitVector {
+    indices: Uint32Array;
+    weights: Float64Array;
+}
+
 interface ParsedProfileRow extends RawTasteProfileRow {
     parsedMetrics: StoredTasteProfileMetrics;
     resolvedPersonality: TastePersonality;
     resolvedFavoriteProtein: string | null;
     mealFreq: Record<string, number>;
-    mealNorm: number;
-    proteinNorm: number;
-    baseNorm: number;
+    mealVec: SparseUnitVector;
+    proteinVec: Float64Array;
+    baseVec: Float64Array;
+    styleVec: Float64Array;
 }
 
 interface CachedPeerCandidate {
@@ -79,15 +85,19 @@ interface CachedOfficeYearData {
     officeMealStats: Map<number, OfficeMealAggregate>;
     officeCrownMeal: OfficeMealAggregate | null;
     peerMatchesByUserId: Map<number, CachedPeerMatchPair>;
+    peerMatchesByUserId: Map<number, CachedPeerMatchPair>;
 }
 
 const officeRecapCache = new Map<number, CachedOfficeYearData>();
 
-const TWIN_WEIGHT_MEALS = 0.40;
-const TWIN_WEIGHT_PROTEINS = 0.30;
-const TWIN_WEIGHT_BASES = 0.20;
-const TWIN_WEIGHT_PERSONALITY = 0.10;
+const TWIN_WEIGHT_MEALS = 0.35;
+const TWIN_WEIGHT_PROTEINS = 0.25;
+const TWIN_WEIGHT_BASES = 0.15;
+const TWIN_WEIGHT_STYLE = 0.15;
+const TWIN_WEIGHT_HABITS = 0.10;
+const MIN_TASTE_TWIN_MEALS = 20;
 const TWIN_MIN_SIMILARITY_PERCENT = 30;
+const OPPOSITE_MAX_SIMILARITY_PERCENT = 50;
 const OPPOSITE_MAX_SIMILARITY_PERCENT = 50;
 
 const EMPTY_METRICS: StoredTasteProfileMetrics = {
@@ -111,6 +121,9 @@ const EMPTY_METRICS: StoredTasteProfileMetrics = {
 };
 
 function resolvePersonality(rawType: string | null | undefined): TastePersonality {
+    if (rawType === "TRADITIONALIST") {
+        return "LOYALIST";
+    }
     if (rawType && Object.prototype.hasOwnProperty.call(tastePersonalities, rawType)) {
         return rawType as TastePersonality;
     }
@@ -181,6 +194,13 @@ function getPeerMealFrequencyMap(metrics: StoredTasteProfileMetrics): Record<str
             freq[key] = tm.count;
         }
     }
+    // Backfill remaining non-top-5 unique dishes on legacy rows whose meals map holds base codes
+    for (const mealId of metrics.uniqueMealIds) {
+        const key = String(mealId);
+        if (!freq[key]) {
+            freq[key] = 1;
+        }
+    }
     return freq;
 }
 
@@ -200,29 +220,129 @@ function getPeerMealOrderCount(metrics: StoredTasteProfileMetrics, mealId: numbe
     return 0;
 }
 
-function computeVectorNorm(vec: Record<string, number>): number {
-    let sumSq = 0;
-    for (const v of Object.values(vec)) {
-        if (v > 0) sumSq += v * v;
-    }
-    return Math.sqrt(sumSq);
+const EMPTY_SPARSE_VEC: SparseUnitVector = {
+    indices: new Uint32Array(0),
+    weights: new Float64Array(0),
+};
+
+function buildStyleFeatureMap(metrics: StoredTasteProfileMetrics): Record<string, number> {
+    const combined: Record<string, number> = {};
+    const addPrefixed = (prefix: string, source: Record<string, number> | undefined) => {
+        if (!source) return;
+        for (const [k, v] of Object.entries(source)) {
+            if (v > 0) combined[`${prefix}:${k}`] = v;
+        }
+    };
+    addPrefixed("prep", metrics.preparations);
+    addPrefixed("mod", metrics.modifiers);
+    addPrefixed("grp", metrics.supergroups);
+    addPrefixed("combo", metrics.combinations);
+    return combined;
 }
 
-function computeFastCosineSimilarity(
-    a: Record<string, number>,
-    normA: number,
-    b: Record<string, number>,
-    normB: number
-): number {
-    if (normA === 0 || normB === 0) return 0;
-    let dot = 0;
-    for (const [k, va] of Object.entries(a)) {
-        const vb = b[k];
-        if (va && vb) {
-            dot += va * vb;
+function buildVocabIndex(maps: Array<Record<string, number>>): Map<string, number> {
+    const vocab = new Map<string, number>();
+    for (const m of maps) {
+        for (const [k, v] of Object.entries(m)) {
+            if (v > 0 && !vocab.has(k)) {
+                vocab.set(k, vocab.size);
+            }
         }
     }
-    return dot / (normA * normB);
+    return vocab;
+}
+
+function buildDenseUnitVector(source: Record<string, number>, vocab: Map<string, number>): Float64Array {
+    const vec = new Float64Array(vocab.size);
+    let sumSq = 0;
+    for (const [k, v] of Object.entries(source)) {
+        if (v <= 0) continue;
+        const idx = vocab.get(k);
+        if (idx !== undefined) {
+            vec[idx] = v;
+            sumSq += v * v;
+        }
+    }
+    if (sumSq === 0) return vec;
+    const invNorm = 1 / Math.sqrt(sumSq);
+    for (let i = 0; i < vec.length; i++) {
+        vec[i] = (vec[i] ?? 0) * invNorm;
+    }
+    return vec;
+}
+
+function dotDenseUnit(a: Float64Array, b: Float64Array): number {
+    let dot = 0;
+    for (let i = 0; i < a.length; i++) {
+        dot += (a[i] ?? 0) * (b[i] ?? 0);
+    }
+    return dot;
+}
+
+function buildSparseMealTfIdfVector(
+    freq: Record<string, number>,
+    mealVocab: Map<string, number>,
+    mealIdf: Float64Array
+): SparseUnitVector {
+    const pairs: Array<[number, number]> = [];
+    let sumSq = 0;
+    for (const [key, count] of Object.entries(freq)) {
+        if (count <= 0) continue;
+        const idx = mealVocab.get(key);
+        if (idx === undefined) continue;
+        // Sublinear TF * IDF so signature dishes outweigh universal office staples
+        const w = Math.sqrt(count) * (mealIdf[idx] ?? 1);
+        pairs.push([idx, w]);
+        sumSq += w * w;
+    }
+    if (pairs.length === 0 || sumSq === 0) return EMPTY_SPARSE_VEC;
+    pairs.sort((a, b) => a[0] - b[0]);
+
+    const indices = new Uint32Array(pairs.length);
+    const weights = new Float64Array(pairs.length);
+    const invNorm = 1 / Math.sqrt(sumSq);
+    for (let i = 0; i < pairs.length; i++) {
+        const pair = pairs[i]!;
+        indices[i] = pair[0];
+        weights[i] = pair[1] * invNorm;
+    }
+    return { indices, weights };
+}
+
+function dotSparseUnit(a: SparseUnitVector, b: SparseUnitVector): { cosine: number; sharedCount: number } {
+    const idxA = a.indices;
+    const idxB = b.indices;
+    const wA = a.weights;
+    const wB = b.weights;
+    let i = 0;
+    let j = 0;
+    let cosine = 0;
+    let sharedCount = 0;
+
+    while (i < idxA.length && j < idxB.length) {
+        const ia = idxA[i]!;
+        const ib = idxB[j]!;
+        if (ia === ib) {
+            cosine += (wA[i] ?? 0) * (wB[j] ?? 0);
+            sharedCount++;
+            i++;
+            j++;
+        } else if (ia < ib) {
+            i++;
+        } else {
+            j++;
+        }
+    }
+    return { cosine, sharedCount };
+}
+
+function computeHabitSimilarity(a: ParsedProfileRow, b: ParsedProfileRow): number {
+    const cDiff = Math.abs(a.parsedMetrics.consistencyScore - b.parsedMetrics.consistencyScore) / 100;
+    const dDiff = Math.abs(a.parsedMetrics.diversityScore - b.parsedMetrics.diversityScore) / 100;
+    const sDiff = Math.min(1, Math.abs((a.parsedMetrics.swallowRatio ?? 0) - (b.parsedMetrics.swallowRatio ?? 0)));
+    const continuous = Math.max(0, 1 - (cDiff + dDiff + sDiff) / 3);
+    const personalityMatch = a.resolvedPersonality === b.resolvedPersonality ? 1 : 0;
+    return 0.70 * continuous + 0.30 * personalityMatch;
 }
 
 function isBetterTwinCandidate(
@@ -280,12 +400,50 @@ function getOrBuildOfficeYearData(
 
     const profileByUserId = new Map<number, ParsedProfileRow>();
     const activePool: ParsedProfileRow[] = [];
+    const stagedRows: Array<{
+        row: RawTasteProfileRow;
+        parsedMetrics: StoredTasteProfileMetrics;
+        mealFreq: Record<string, number>;
+        styleMap: Record<string, number>;
+    }> = [];
 
     for (const row of allProfiles) {
         const parsedMetrics = parseMetrics(row.metrics);
         const mealFreq = getPeerMealFrequencyMap(parsedMetrics);
+        const styleMap = buildStyleFeatureMap(parsedMetrics);
+        stagedRows.push({ row, parsedMetrics, mealFreq, styleMap });
+    }
+
+    const activeStaged = stagedRows.filter((s) => s.row.totalMealsSelected > 0);
+    const eligibleTwinStaged = activeStaged.filter(
+        (s) => s.row.totalMealsSelected >= MIN_TASTE_TWIN_MEALS
+    );
+
+    // Build shared vocabularies & TF-IDF weights once per year cache build
+    const mealVocab = buildVocabIndex(eligibleTwinStaged.map((s) => s.mealFreq));
+    const mealDocFreq = new Uint32Array(mealVocab.size);
+    for (const s of eligibleTwinStaged) {
+        for (const [k, v] of Object.entries(s.mealFreq)) {
+            if (v > 0) {
+                const idx = mealVocab.get(k);
+                if (idx !== undefined) mealDocFreq[idx] = (mealDocFreq[idx] ?? 0) + 1;
+            }
+        }
+    }
+    const numDocs = Math.max(1, eligibleTwinStaged.length);
+    const mealIdf = new Float64Array(mealVocab.size);
+    for (let i = 0; i < mealVocab.size; i++) {
+        mealIdf[i] = 1 + Math.log((numDocs + 1) / ((mealDocFreq[i] ?? 0) + 1));
+    }
+
+    const proteinVocab = buildVocabIndex(activeStaged.map((s) => s.parsedMetrics.proteins));
+    const baseVocab = buildVocabIndex(activeStaged.map((s) => s.parsedMetrics.bases));
+    const styleVocab = buildVocabIndex(activeStaged.map((s) => s.styleMap));
+
+    for (const { row, parsedMetrics, mealFreq, styleMap } of stagedRows) {
         const parsed: ParsedProfileRow = {
             ...row,
+            parsedMetrics,
             parsedMetrics,
             resolvedPersonality: resolvePersonality(row.personalityType),
             resolvedFavoriteProtein:
@@ -293,9 +451,10 @@ function getOrBuildOfficeYearData(
                 tasteProfileHelper.findFavorite(parsedMetrics.proteins) ??
                 null,
             mealFreq,
-            mealNorm: computeVectorNorm(mealFreq),
-            proteinNorm: computeVectorNorm(parsedMetrics.proteins),
-            baseNorm: computeVectorNorm(parsedMetrics.bases),
+            mealVec: buildSparseMealTfIdfVector(mealFreq, mealVocab, mealIdf),
+            proteinVec: buildDenseUnitVector(parsedMetrics.proteins, proteinVocab),
+            baseVec: buildDenseUnitVector(parsedMetrics.bases, baseVocab),
+            styleVec: buildDenseUnitVector(styleMap, styleVocab),
         };
         profileByUserId.set(row.userId, parsed);
         if (parsed.totalMealsSelected > 0) {
@@ -389,57 +548,39 @@ function getOrBuildOfficeYearData(
     };
 
     const peerMatchesByUserId = new Map<number, CachedPeerMatchPair>();
-    for (const p of activePool) {
+    const twinEligiblePool = activePool.filter(
+        (p) => p.totalMealsSelected >= MIN_TASTE_TWIN_MEALS
+    );
+    for (const p of twinEligiblePool) {
         peerMatchesByUserId.set(p.userId, { twin: null, opposite: null });
     }
 
-    for (let i = 0; i < activePool.length; i++) {
-        const userA = activePool[i];
+    for (let i = 0; i < twinEligiblePool.length; i++) {
+        const userA = twinEligiblePool[i];
         if (!userA) continue;
         const matchesA = peerMatchesByUserId.get(userA.userId)!;
 
-        for (let j = i + 1; j < activePool.length; j++) {
-            const userB = activePool[j];
+        for (let j = i + 1; j < twinEligiblePool.length; j++) {
+            const userB = twinEligiblePool[j];
             if (!userB) continue;
             const matchesB = peerMatchesByUserId.get(userB.userId)!;
 
-            let sharedMealsCount = 0;
-            for (const mId of Object.keys(userA.mealFreq)) {
-                if (userB.mealFreq[mId]) {
-                    sharedMealsCount++;
-                }
-            }
-
-            const mealSim = computeFastCosineSimilarity(
-                userA.mealFreq,
-                userA.mealNorm,
-                userB.mealFreq,
-                userB.mealNorm
+            const { cosine: mealSim, sharedCount: sharedMealsCount } = dotSparseUnit(
+                userA.mealVec,
+                userB.mealVec
             );
-            const proteinSim = computeFastCosineSimilarity(
-                userA.parsedMetrics.proteins,
-                userA.proteinNorm,
-                userB.parsedMetrics.proteins,
-                userB.proteinNorm
-            );
-            const baseSim = computeFastCosineSimilarity(
-                userA.parsedMetrics.bases,
-                userA.baseNorm,
-                userB.parsedMetrics.bases,
-                userB.baseNorm
-            );
-
+            const proteinSim = dotDenseUnit(userA.proteinVec, userB.proteinVec);
+            const baseSim = dotDenseUnit(userA.baseVec, userB.baseVec);
+            const styleSim = dotDenseUnit(userA.styleVec, userB.styleVec);
             const hasPalateOverlap = mealSim > 0 || proteinSim > 0;
-            const personalityBonus =
-                hasPalateOverlap && userA.resolvedPersonality === userB.resolvedPersonality
-                    ? 1
-                    : 0;
+            const habitSim = hasPalateOverlap ? computeHabitSimilarity(userA, userB) : 0;
 
             const weighted =
                 TWIN_WEIGHT_MEALS * mealSim +
                 TWIN_WEIGHT_PROTEINS * proteinSim +
                 TWIN_WEIGHT_BASES * baseSim +
-                TWIN_WEIGHT_PERSONALITY * personalityBonus;
+                TWIN_WEIGHT_STYLE * styleSim +
+                TWIN_WEIGHT_HABITS * habitSim;
 
             const sharesFavProtein = Boolean(
                 userA.resolvedFavoriteProtein &&
@@ -482,6 +623,7 @@ function getOrBuildOfficeYearData(
         officeAverages,
         officeMealStats,
         officeCrownMeal,
+        peerMatchesByUserId,
         peerMatchesByUserId,
     };
 
@@ -544,6 +686,7 @@ export function buildTasteProfileRecap(
         officeAverages,
         officeMealStats,
         officeCrownMeal,
+        peerMatchesByUserId,
         peerMatchesByUserId,
     } = getOrBuildOfficeYearData(calendarYear, allProfiles);
 
@@ -939,12 +1082,21 @@ export function buildTasteProfileRecap(
     }
 
     // ── 7. Office Taste Twin & Taste Opposite (O(1) Cached Map Lookup) ───────
+    // ── 7. Office Taste Twin & Taste Opposite (O(1) Cached Map Lookup) ───────
     let tasteTwinCard: UnorderedSlideCard | null = null;
     let tasteOppositeCard: UnorderedSlideCard | null = null;
     const cachedMatches = peerMatchesByUserId.get(targetUserId);
 
     if (cachedMatches) {
+    const cachedMatches = peerMatchesByUserId.get(targetUserId);
+
+    if (cachedMatches) {
         let twinUserId: number | null = null;
+        const bestCandidate = cachedMatches.twin;
+
+        if (bestCandidate) {
+            const bestPeer = bestCandidate.peer;
+            const rawTwinScore = Math.min(99, Math.round(bestCandidate.score * 100));
         const bestCandidate = cachedMatches.twin;
 
         if (bestCandidate) {
@@ -955,8 +1107,13 @@ export function buildTasteProfileRecap(
                 const peerName = bestPeer.user?.name ?? `User #${bestPeer.userId}`;
                 const sharedFavoriteProtein =
                     bestCandidate.sharesFavProtein && favoriteProtein
+                    bestCandidate.sharesFavProtein && favoriteProtein
                         ? resolveProteinName(favoriteProtein, proteinNameMap)
                         : null;
+                const sharedMeal = userMetrics.topMeals.find(
+                    (um) => getPeerMealOrderCount(bestPeer.parsedMetrics, um.id) > 0
+                );
+                const bestSharedMealName = sharedMeal?.name ?? null;
                 const sharedMeal = userMetrics.topMeals.find(
                     (um) => getPeerMealOrderCount(bestPeer.parsedMetrics, um.id) > 0
                 );
@@ -969,7 +1126,7 @@ export function buildTasteProfileRecap(
                     subtitle: `${rawTwinScore}% palate similarity${
                         bestSharedMealName ? ` · You both love ${bestSharedMealName}` : ""
                     }`,
-                    description: `Matched across your top meals, protein picks, and lunch habits.`,
+                    description: `Matched across your signature dishes, protein picks, prep styles, and lunch habits.`,
                     value: rawTwinScore,
                     unit: "%",
                     rank: 1,
@@ -991,9 +1148,15 @@ export function buildTasteProfileRecap(
         if (lowestCandidate && lowestCandidate.peer.userId !== twinUserId) {
             const lowestPeer = lowestCandidate.peer;
             const rawOppositeScore = Math.max(0, Math.round(lowestCandidate.score * 100));
+        const lowestCandidate = cachedMatches.opposite;
+        if (lowestCandidate && lowestCandidate.peer.userId !== twinUserId) {
+            const lowestPeer = lowestCandidate.peer;
+            const rawOppositeScore = Math.max(0, Math.round(lowestCandidate.score * 100));
             if (rawOppositeScore <= OPPOSITE_MAX_SIMILARITY_PERCENT) {
                 const peerName = lowestPeer.user?.name ?? `User #${lowestPeer.userId}`;
                 const peerTopMeal = lowestPeer.parsedMetrics.topMeals[0]?.name ?? null;
+                const peerFavoriteProtein = lowestPeer.resolvedFavoriteProtein
+                    ? resolveProteinName(lowestPeer.resolvedFavoriteProtein, proteinNameMap)
                 const peerFavoriteProtein = lowestPeer.resolvedFavoriteProtein
                     ? resolveProteinName(lowestPeer.resolvedFavoriteProtein, proteinNameMap)
                     : null;
@@ -1065,6 +1228,14 @@ export function buildTasteProfileRecap(
         isUser: true,
     };
     const dominantMeta = tastePersonalities[dominantCohort.type];
+    const dominantCohort = officeProfiles[0] ?? {
+        type: userPersonality,
+        name: personalityMeta.name,
+        count: cohortCount,
+        percentage: cohortPercentage,
+        isUser: true,
+    };
+    const dominantMeta = tastePersonalities[dominantCohort.type];
     const userCohortRank =
         1 + officeProfiles.filter((item) => item.count > cohortCount).length;
 
@@ -1083,6 +1254,7 @@ export function buildTasteProfileRecap(
             repeatedMeals: userMetrics.repeatedMeals,
         }),
 
+        // 2. Personality (User's own personality)
         // 2. Personality (User's own personality)
         {
             id: "slide-personality",
@@ -1113,6 +1285,27 @@ export function buildTasteProfileRecap(
             description: `Across ${totalParticipants} active diners, the office split into ${officeProfiles.length} distinct taste personalities this year.`,
             value: cohortPercentage,
             unit: "% in your tribe",
+            rank: null,
+            totalParticipants,
+            percentile: cohortPercentage,
+            officeAverage: null,
+        },
+
+        // 3. Office Personalities Map (Descending array of office profiles with isUser flag)
+        {
+            id: "slide-personality-map",
+            category: "PERSONALITY_MAP",
+            title:
+                dominantCohort.type === userPersonality
+                    ? `${dominantMeta.pluralName} Rule the Office (${dominantCohort.percentage}%)`
+                    : `The Office Palate: ${dominantMeta.pluralName} Lead at ${dominantCohort.percentage}%`,
+            subtitle:
+                dominantCohort.type === userPersonality
+                    ? `Your ${personalityMeta.name} tribe is the #1 largest personality group in the office (${dominantCohort.count} of ${totalParticipants} colleagues)`
+                    : `${dominantCohort.count} colleagues are ${dominantMeta.pluralName}, while your ${personalityMeta.name} group has ${cohortCount} (${cohortPercentage}%)`,
+            description: `Across ${totalParticipants} active diners, the office split into ${officeProfiles.length} distinct taste personalities this year.`,
+            value: cohortPercentage,
+            unit: "% in your tribe",
             rank: userCohortRank,
             totalParticipants,
             percentile: cohortPercentage,
@@ -1120,6 +1313,7 @@ export function buildTasteProfileRecap(
             metadata: officeProfiles,
         },
 
+        // 4. Top Meal
         // 4. Top Meal
         topMealCard,
 
